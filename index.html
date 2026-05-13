@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>中国象棋</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    background: #f5e6c8;
+    font-family: 'KaiTi', 'STKaiti', 'SimSun', serif;
+    user-select: none;
+}
+h1 {
+    margin-bottom: 8px;
+    color: #5d3a1a;
+    font-size: 28px;
+}
+#status {
+    margin-bottom: 12px;
+    font-size: 20px;
+    font-weight: bold;
+    color: #8b0000;
+    height: 28px;
+}
+canvas {
+    cursor: pointer;
+    border-radius: 8px;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+    width: 584px;
+    height: 646px;
+}
+button {
+    margin-top: 12px;
+    padding: 8px 24px;
+    font-size: 16px;
+    border: none;
+    border-radius: 6px;
+    background: #8b4513;
+    color: #fff;
+    cursor: pointer;
+    font-family: inherit;
+}
+button:hover { background: #a0522d; }
+</style>
+</head>
+<body>
+<h1>中国象棋</h1>
+<div id="status">红方走子</div>
+<canvas id="board"></canvas>
+<button id="restart">重新开始</button>
+
+<script>
+// ========== 常量 ==========
+const ROWS = 10;
+const COLS = 9;
+const CELL_SIZE = 62;
+const MARGIN = 44;
+const PIECE_R = 25;
+const BOARD_W = (COLS - 1) * CELL_SIZE;
+const BOARD_H = (ROWS - 1) * CELL_SIZE;
+
+const canvas = document.getElementById('board');
+const ctx = canvas.getContext('2d');
+const statusDiv = document.getElementById('status');
+
+canvas.width = BOARD_W + MARGIN * 2;
+canvas.height = BOARD_H + MARGIN * 2;
+
+// 棋子中文名映射
+const PIECE_NAMES = {
+    red:  { king: '帅', advisor: '仕', elephant: '相', horse: '马', chariot: '车', cannon: '炮', soldier: '兵' },
+    black:{ king: '将', advisor: '士', elephant: '象', horse: '马', chariot: '车', cannon: '炮', soldier: '卒' }
+};
+
+// ========== 游戏状态 ==========
+let board = [];
+let currentTurn = 'red';
+let selectedRow = -1;
+let selectedCol = -1;
+let validMoves = [];
+let gameOver = null; // 'red' | 'black' | null
+
+// 调试：错误捕获
+window.onerror = function(msg, url, line, col, err) {
+    console.error('JS Error:', msg, 'line:', line, 'col:', col, err);
+    alert('JS错误: ' + msg + ' (line ' + line + ')');
+};
+
+// ========== 初始化棋盘 ==========
+function initBoard() {
+    const b = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+
+    const place = (color, row, cols) => {
+        const types = ['chariot','horse','elephant','advisor','king','advisor','elephant','horse','chariot'];
+        cols.forEach((c, i) => { b[row][c] = { type: types[i], color }; });
+    };
+
+    place('black', 0, [0,1,2,3,4,5,6,7,8]);  // 黑方底线
+    b[2][1] = { type: 'cannon', color: 'black' };
+    b[2][7] = { type: 'cannon', color: 'black' };
+    for (let c = 0; c < 9; c += 2) b[3][c] = { type: 'soldier', color: 'black' };
+
+    for (let c = 0; c < 9; c += 2) b[6][c] = { type: 'soldier', color: 'red' };
+    b[7][1] = { type: 'cannon', color: 'red' };
+    b[7][7] = { type: 'cannon', color: 'red' };
+    place('red', 9, [0,1,2,3,4,5,6,7,8]);    // 红方底线
+
+    return b;
+}
+
+// ========== 工具函数 ==========
+function cloneBoard(b) {
+    return b.map(row => row.map(cell => cell ? { ...cell } : null));
+}
+
+function inBounds(r, c) { return r >= 0 && r < ROWS && c >= 0 && c < COLS; }
+
+function inPalace(r, c, color) {
+    if (c < 3 || c > 5) return false;
+    return color === 'black' ? (r >= 0 && r <= 2) : (r >= 7 && r <= 9);
+}
+
+function hasCrossedRiver(r, color) {
+    return color === 'red' ? r <= 4 : r >= 5;
+}
+
+function findKing(b, color) {
+    for (let r = 0; r < ROWS; r++)
+        for (let c = 0; c < COLS; c++)
+            if (b[r][c] && b[r][c].type === 'king' && b[r][c].color === color)
+                return { row: r, col: c };
+    return null;
+}
+
+// ========== 走法生成 ==========
+function getRawMoves(b, row, col) {
+    const piece = b[row][col];
+    if (!piece) return [];
+    const { type, color } = piece;
+    const moves = [];
+
+    const addIf = (r, c) => {
+        if (!inBounds(r, c)) return;
+        if (b[r][c] && b[r][c].color === color) return;
+        moves.push({ row: r, col: c });
+    };
+
+    const scanLine = (dr, dc, captureOnly) => {
+        for (let s = 1; s < 10; s++) {
+            const r = row + dr * s, c = col + dc * s;
+            if (!inBounds(r, c)) break;
+            if (b[r][c]) {
+                if (!captureOnly && b[r][c].color !== color) moves.push({ row: r, col: c });
+                if (captureOnly) {
+                    // 找炮架后的目标
+                    for (let s2 = s + 1; s2 < 10; s2++) {
+                        const r2 = row + dr * s2, c2 = col + dc * s2;
+                        if (!inBounds(r2, c2)) break;
+                        if (b[r2][c2]) {
+                            if (b[r2][c2].color !== color) moves.push({ row: r2, col: c2 });
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            if (!captureOnly) moves.push({ row: r, col: c });
+        }
+    };
+
+    switch (type) {
+        case 'king': {
+            const dirs = [[-1,0],[1,0],[0,-1],[0,1]];
+            for (const [dr, dc] of dirs) {
+                const r = row + dr, c = col + dc;
+                if (inPalace(r, c, color)) addIf(r, c);
+            }
+            break;
+        }
+        case 'advisor': {
+            const dirs = [[-1,-1],[-1,1],[1,-1],[1,1]];
+            for (const [dr, dc] of dirs) {
+                const r = row + dr, c = col + dc;
+                if (inPalace(r, c, color)) addIf(r, c);
+            }
+            break;
+        }
+        case 'elephant': {
+            const jumps = [
+                { tr: -2, tc: -2, er: -1, ec: -1 },
+                { tr: -2, tc:  2, er: -1, ec:  1 },
+                { tr:  2, tc: -2, er:  1, ec: -1 },
+                { tr:  2, tc:  2, er:  1, ec:  1 }
+            ];
+            for (const { tr, tc, er, ec } of jumps) {
+                const r = row + tr, c = col + tc;
+                const er2 = row + er, ec2 = col + ec;
+                if (!inBounds(r, c)) continue;
+                // 不能过河
+                if (color === 'black' && r > 4) continue;
+                if (color === 'red' && r < 5) continue;
+                // 象眼被堵（含边界保护）
+                if (!inBounds(er2, ec2) || b[er2][ec2]) continue;
+                addIf(r, c);
+            }
+            break;
+        }
+        case 'horse': {
+            const jumps = [
+                { lr: -1, lc: 0, tr: -2, tc: -1 }, { lr: -1, lc: 0, tr: -2, tc: 1 },
+                { lr:  1, lc: 0, tr:  2, tc: -1 }, { lr:  1, lc: 0, tr:  2, tc: 1 },
+                { lr: 0, lc: -1, tr: -1, tc: -2 }, { lr: 0, lc: -1, tr:  1, tc: -2 },
+                { lr: 0, lc:  1, tr: -1, tc:  2 }, { lr: 0, lc:  1, tr:  1, tc:  2 }
+            ];
+            for (const { lr, lc, tr, tc } of jumps) {
+                // 蹩马脚（含边界保护）
+                const legRow = row + lr, legCol = col + lc;
+                if (!inBounds(legRow, legCol) || b[legRow][legCol]) continue;
+                addIf(row + tr, col + tc);
+            }
+            break;
+        }
+        case 'chariot':
+            scanLine(-1, 0, false);
+            scanLine(1, 0, false);
+            scanLine(0, -1, false);
+            scanLine(0, 1, false);
+            break;
+        case 'cannon':
+            for (const [dr, dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+                let screen = false;
+                for (let s = 1; s < 10; s++) {
+                    const r = row + dr * s, c = col + dc * s;
+                    if (!inBounds(r, c)) break;
+                    if (!screen) {
+                        if (b[r][c]) { screen = true; }
+                        else { moves.push({ row: r, col: c }); }
+                    } else {
+                        if (b[r][c]) {
+                            if (b[r][c].color !== color) moves.push({ row: r, col: c });
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        case 'soldier': {
+            const forward = color === 'red' ? -1 : 1;
+            addIf(row + forward, col);
+            if (hasCrossedRiver(row, color)) {
+                addIf(row, col - 1);
+                addIf(row, col + 1);
+            }
+            break;
+        }
+    }
+    return moves;
+}
+
+// ========== 合法性检查 ==========
+function flyingGeneralsCheck(b) {
+    const rk = findKing(b, 'red');
+    const bk = findKing(b, 'black');
+    if (!rk || !bk) return false;
+    if (rk.col !== bk.col) return false;
+    const minRow = Math.min(rk.row, bk.row);
+    const maxRow = Math.max(rk.row, bk.row);
+    for (let r = minRow + 1; r < maxRow; r++) {
+        if (b[r][rk.col]) return false;
+    }
+    return true; // 飞将
+}
+
+function isInCheck(b, color) {
+    const king = findKing(b, color);
+    if (!king) return true;
+    const enemy = color === 'red' ? 'black' : 'red';
+    for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+            if (b[r][c] && b[r][c].color === enemy) {
+                const moves = getRawMoves(b, r, c);
+                if (moves.some(m => m.row === king.row && m.col === king.col))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+function isMoveLegal(b, fromRow, fromCol, toRow, toCol) {
+    const nb = cloneBoard(b);
+    nb[toRow][toCol] = nb[fromRow][fromCol];
+    nb[fromRow][fromCol] = null;
+    const color = nb[toRow][toCol].color;
+    // 走后不能被将军
+    if (isInCheck(nb, color)) return false;
+    // 飞将检查
+    if (flyingGeneralsCheck(nb)) return false;
+    return true;
+}
+
+function getValidMoves(b, row, col) {
+    const raw = getRawMoves(b, row, col);
+    return raw.filter(m => isMoveLegal(b, row, col, m.row, m.col));
+}
+
+function hasLegalMove(b, color) {
+    for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+            if (b[r][c] && b[r][c].color === color) {
+                if (getValidMoves(b, r, c).length > 0) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ========== 绘制 ==========
+function drawBoard() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // 背景
+    ctx.fillStyle = '#f0d9a0';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    const ox = MARGIN, oy = MARGIN;
+
+    // 棋盘底色
+    ctx.fillStyle = '#e8c96a';
+    ctx.fillRect(ox - 10, oy - 10, BOARD_W + 20, BOARD_H + 20);
+
+    ctx.strokeStyle = '#3a2a0a';
+    ctx.lineWidth = 1.5;
+
+    // 横线
+    for (let r = 0; r < ROWS; r++) {
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + r * CELL_SIZE);
+        ctx.lineTo(ox + BOARD_W, oy + r * CELL_SIZE);
+        ctx.stroke();
+    }
+
+    // 竖线（河界断开）
+    for (let c = 0; c < COLS; c++) {
+        // 上段
+        ctx.beginPath();
+        ctx.moveTo(ox + c * CELL_SIZE, oy);
+        ctx.lineTo(ox + c * CELL_SIZE, oy + 4 * CELL_SIZE);
+        ctx.stroke();
+        // 下段
+        ctx.beginPath();
+        ctx.moveTo(ox + c * CELL_SIZE, oy + 5 * CELL_SIZE);
+        ctx.lineTo(ox + c * CELL_SIZE, oy + 9 * CELL_SIZE);
+        ctx.stroke();
+    }
+
+    // 左右边界竖线（不断开）
+    ctx.beginPath();
+    ctx.moveTo(ox, oy);
+    ctx.lineTo(ox, oy + 9 * CELL_SIZE);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(ox + 8 * CELL_SIZE, oy);
+    ctx.lineTo(ox + 8 * CELL_SIZE, oy + 9 * CELL_SIZE);
+    ctx.stroke();
+
+    // 九宫斜线 - 黑方
+    ctx.beginPath();
+    ctx.moveTo(ox + 3 * CELL_SIZE, oy);
+    ctx.lineTo(ox + 5 * CELL_SIZE, oy + 2 * CELL_SIZE);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(ox + 5 * CELL_SIZE, oy);
+    ctx.lineTo(ox + 3 * CELL_SIZE, oy + 2 * CELL_SIZE);
+    ctx.stroke();
+
+    // 九宫斜线 - 红方
+    ctx.beginPath();
+    ctx.moveTo(ox + 3 * CELL_SIZE, oy + 7 * CELL_SIZE);
+    ctx.lineTo(ox + 5 * CELL_SIZE, oy + 9 * CELL_SIZE);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(ox + 5 * CELL_SIZE, oy + 7 * CELL_SIZE);
+    ctx.lineTo(ox + 3 * CELL_SIZE, oy + 9 * CELL_SIZE);
+    ctx.stroke();
+
+    // 楚河 汉界
+    ctx.fillStyle = '#3a2a0a';
+    ctx.font = 'bold 22px "KaiTi","STKaiti","SimSun",serif';
+    ctx.textAlign = 'center';
+    const riverY = oy + 4.5 * CELL_SIZE;
+    ctx.fillText('楚  河', ox + 2 * CELL_SIZE, riverY + 7);
+    ctx.fillText('汉  界', ox + 6 * CELL_SIZE, riverY + 7);
+
+    // 合法走位提示
+    ctx.fillStyle = 'rgba(0,180,0,0.3)';
+    for (const m of validMoves) {
+        ctx.beginPath();
+        ctx.arc(ox + m.col * CELL_SIZE, oy + m.row * CELL_SIZE, 10, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    // 棋子
+    for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+            if (!board[r][c]) continue;
+            const piece = board[r][c];
+            const x = ox + c * CELL_SIZE;
+            const y = oy + r * CELL_SIZE;
+
+            // 选中高亮
+            if (r === selectedRow && c === selectedCol) {
+                ctx.beginPath();
+                ctx.arc(x, y, PIECE_R + 4, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(0,100,255,0.4)';
+                ctx.fill();
+            }
+
+            // 棋子阴影
+            ctx.beginPath();
+            ctx.arc(x + 2, y + 2, PIECE_R, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(0,0,0,0.2)';
+            ctx.fill();
+
+            // 棋子底色
+            ctx.beginPath();
+            ctx.arc(x, y, PIECE_R, 0, Math.PI * 2);
+            const grad = ctx.createRadialGradient(x - 5, y - 7, 3, x, y, PIECE_R);
+            if (piece.color === 'red') {
+                grad.addColorStop(0, '#fff8e8');
+                grad.addColorStop(1, '#e8c878');
+            } else {
+                grad.addColorStop(0, '#f8f8f8');
+                grad.addColorStop(1, '#c8c0a8');
+            }
+            ctx.fillStyle = grad;
+            ctx.fill();
+
+            // 棋子边框
+            ctx.beginPath();
+            ctx.arc(x, y, PIECE_R, 0, Math.PI * 2);
+            ctx.strokeStyle = piece.color === 'red' ? '#8b0000' : '#1a1a1a';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            // 内圈
+            ctx.beginPath();
+            ctx.arc(x, y, PIECE_R - 4, 0, Math.PI * 2);
+            ctx.strokeStyle = piece.color === 'red' ? '#a05030' : '#505050';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+
+            // 文字
+            const name = PIECE_NAMES[piece.color][piece.type];
+            ctx.fillStyle = piece.color === 'red' ? '#b00000' : '#1a1a1a';
+            ctx.font = `bold ${PIECE_R}px "KaiTi","STKaiti","SimSun",serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(name, x, y + 1);
+        }
+    }
+}
+
+// ========== 点击处理 ==========
+canvas.addEventListener('click', (e) => {
+    if (gameOver) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    const mx = (e.clientX - rect.left) * scaleX;
+    const my = (e.clientY - rect.top) * scaleY;
+
+    // 找最近的棋盘交叉点
+    const col = Math.round((mx - MARGIN) / CELL_SIZE);
+    const row = Math.round((my - MARGIN) / CELL_SIZE);
+
+    // 检查点击是否在交叉点附近
+    const nearX = MARGIN + col * CELL_SIZE;
+    const nearY = MARGIN + row * CELL_SIZE;
+    const dist = Math.sqrt((mx - nearX) ** 2 + (my - nearY) ** 2);
+    console.log('click:', {clientX:e.clientX, clientY:e.clientY, rectW:rect.width, rectH:rect.height, scaleX, scaleY, mx, my, row, col, dist, inBounds: inBounds(row,col), selectedRow, selectedCol, piece: row>=0&&row<ROWS&&board[row]&&board[row][col] ? PIECE_NAMES[board[row][col].color][board[row][col].type] : 'none'});
+
+    if (!inBounds(row, col) || dist > CELL_SIZE) {
+        console.log('click rejected: out of bounds or too far, dist=' + dist.toFixed(1));
+        return;
+    }
+
+    // 已选中棋子
+    if (selectedRow >= 0 && selectedCol >= 0) {
+        const isTarget = validMoves.some(m => m.row === row && m.col === col);
+
+        if (isTarget) {
+            // 执行走子
+            board[row][col] = board[selectedRow][selectedCol];
+            board[selectedRow][selectedCol] = null;
+            selectedRow = -1;
+            selectedCol = -1;
+            validMoves = [];
+
+            const enemy = currentTurn === 'red' ? 'black' : 'red';
+            if (!hasLegalMove(board, enemy)) {
+                gameOver = currentTurn;
+                statusDiv.textContent = `${currentTurn === 'red' ? '红方' : '黑方'}获胜！`;
+            } else if (isInCheck(board, enemy)) {
+                statusDiv.textContent = `${enemy === 'red' ? '红方' : '黑方'}被将军！`;
+                currentTurn = enemy;
+            } else {
+                currentTurn = enemy;
+                statusDiv.textContent = `${currentTurn === 'red' ? '红方' : '黑方'}走子`;
+            }
+            drawBoard();
+            return;
+        }
+
+        // 点击己方棋子 → 相同则取消，不同则切换
+        if (board[row][col] && board[row][col].color === currentTurn) {
+            if (row === selectedRow && col === selectedCol) {
+                selectedRow = -1;
+                selectedCol = -1;
+                validMoves = [];
+            } else {
+                selectedRow = row;
+                selectedCol = col;
+                validMoves = getValidMoves(board, row, col);
+            }
+            drawBoard();
+            return;
+        }
+
+        // 取消选中
+        selectedRow = -1;
+        selectedCol = -1;
+        validMoves = [];
+        drawBoard();
+        return;
+    }
+
+    // 未选中 → 选中己方棋子
+    if (board[row][col] && board[row][col].color === currentTurn) {
+        selectedRow = row;
+        selectedCol = col;
+        validMoves = getValidMoves(board, row, col);
+        drawBoard();
+    }
+});
+
+// ========== 重新开始 ==========
+document.getElementById('restart').addEventListener('click', () => {
+    board = initBoard();
+    currentTurn = 'red';
+    selectedRow = -1;
+    selectedCol = -1;
+    validMoves = [];
+    gameOver = null;
+    statusDiv.textContent = '红方走子';
+    drawBoard();
+});
+
+// ========== 启动游戏 ==========
+board = initBoard();
+console.log('Board initialized. Red pieces at row 9:', board[9].map(p => p ? PIECE_NAMES[p.color][p.type] : '·').join(' '));
+console.log('Black pieces at row 0:', board[0].map(p => p ? PIECE_NAMES[p.color][p.type] : '·').join(' '));
+console.log('Canvas size:', canvas.width, 'x', canvas.height);
+console.log('Click anywhere on the canvas to test. Check console for debug output.');
+drawBoard();
+</script>
+</body>
+</html>
